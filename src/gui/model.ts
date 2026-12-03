@@ -33,10 +33,30 @@ export type BuildDeps = {
 /** Deepest row depth; rows below it are not expanded. */
 const MAX_DEPTH = 3
 
+/** Parent link unifying subagents (`parentID`) and forks (`fork.sessionID`). */
+export function effectiveParentID(info: SessionInfo): string | undefined {
+  return info.parentID ?? info.fork?.sessionID
+}
+
+/** Walks parent links up to the root session, stopping on a cycle or a parent outside `infos`. */
+export function resolveRootID(infos: readonly SessionInfo[], sessionID: string): string {
+  const byId = new Map<string, SessionInfo>()
+  for (const info of infos) byId.set(info.id, info)
+  let current = sessionID
+  const seen = new Set<string>([current])
+  while (true) {
+    const parent = byId.get(current)
+    const next = parent ? effectiveParentID(parent) : undefined
+    if (!next || seen.has(next) || !byId.has(next)) return current
+    seen.add(next)
+    current = next
+  }
+}
+
 function toRow(info: SessionInfo, depth: number, deps: BuildDeps): Row {
   return {
     id: info.id,
-    parentID: info.parentID,
+    parentID: effectiveParentID(info),
     depth,
     agent: info.agent,
     title: info.title?.trim() || info.agent || info.id,
@@ -80,14 +100,15 @@ export function sortRows<T extends { status: AgentStatus; startedAt: number }>(r
   return [...rows].sort((a, b) => rank(a) - rank(b) || b.startedAt - a.startedAt)
 }
 
-/** All descendants of `rootID` by `parentID`, DFS; direct children have depth 0. */
+/** All descendants of `rootID` by `parentID` or `fork.sessionID`, DFS; direct children have depth 0. */
 export function buildTree(infos: SessionInfo[], rootID: string, deps: BuildDeps): Row[] {
   const children = new Map<string, SessionInfo[]>()
   for (const info of infos) {
-    if (!info.parentID) continue
-    const siblings = children.get(info.parentID)
+    const parent = effectiveParentID(info)
+    if (!parent) continue
+    const siblings = children.get(parent)
     if (siblings) siblings.push(info)
-    else children.set(info.parentID, [info])
+    else children.set(parent, [info])
   }
 
   const rows: Row[] = []
@@ -110,6 +131,21 @@ export function buildTree(infos: SessionInfo[], rootID: string, deps: BuildDeps)
   return rows
 }
 
+/** Running rows plus the ancestors that keep them attached to the tree; finished siblings and ellipsis markers drop out. */
+export function filterActiveRows(rows: readonly Row[]): Row[] {
+  const byId = new Map(rows.map((row) => [row.id, row]))
+  const keep = new Set<string>()
+  for (const row of rows) {
+    if (row.ellipsis || row.status !== "running") continue
+    let current: Row | undefined = row
+    while (current && !keep.has(current.id)) {
+      keep.add(current.id)
+      current = current.parentID ? byId.get(current.parentID) : undefined
+    }
+  }
+  return rows.filter((row) => !row.ellipsis && keep.has(row.id))
+}
+
 export type SessionData = ServerRef["data"]["session"]
 
 /** The session's rows as the panel shows them: the store tree plus background subagents not in the store yet. */
@@ -121,7 +157,10 @@ export function visibleRows(
     status: (id) => data.status(id),
     missing: (id) => data.missing(id),
   }
-  return mergeBackground(buildTree(data.list(), session.id, deps), session.background)
+  const infos = data.list()
+  // Build from the root so opening a nested subagent keeps its siblings and ancestors in view.
+  const rootID = resolveRootID(infos, session.id)
+  return mergeBackground(buildTree(infos, rootID, deps), session.background)
 }
 
 /** Adds running `background` subagents that are not in the store yet, pending rows first. */
@@ -166,6 +205,21 @@ export function lastAssistantText(messages: readonly SessionMessageInfo[]): stri
   return undefined
 }
 
+/** Every reasoning part of the assistant messages, in the order the model produced them. */
+export function reasoningBlocks(messages: readonly SessionMessageInfo[]): string[] {
+  const blocks: string[] = []
+  for (const message of messages) {
+    if (message.type !== "assistant") continue
+    for (const part of message.content) {
+      if (part.type !== "reasoning") continue
+      // A part's text changes in place while it streams, so it must be read on every call, never cached by identity.
+      const text = part.text.trim()
+      if (text) blocks.push(text)
+    }
+  }
+  return blocks
+}
+
 /** The task the agent was given: the first user message with text. Later steering messages are not part of it. */
 export function userPromptText(messages: readonly SessionMessageInfo[]): string | undefined {
   for (const message of messages) {
@@ -178,9 +232,11 @@ export function userPromptText(messages: readonly SessionMessageInfo[]): string 
 
 export function formatTokens(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return "0"
-  if (n < 1000) return String(Math.round(n))
-  const scaled = n < 999_950 ? n / 1e3 : n / 1e6
-  const unit = n < 999_950 ? "k" : "M"
+  // Round once, then branch on the rounded value: 999.6 must get the `k` unit, not print "1000" bare.
+  const rounded = Math.round(n)
+  if (rounded < 1000) return String(rounded)
+  const scaled = rounded < 999_950 ? rounded / 1e3 : rounded / 1e6
+  const unit = rounded < 999_950 ? "k" : "M"
   const text = scaled.toFixed(1)
   return `${text.endsWith(".0") ? text.slice(0, -2) : text}${unit}`
 }
