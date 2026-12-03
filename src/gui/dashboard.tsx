@@ -1,6 +1,6 @@
 import { For, Show, batch, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js"
 import { createKeyed, usePlugin, type MountedSession } from "@opencode/plugin/gui"
-import { formatCost, formatTokens, visibleRows, type Row } from "./model.js"
+import { filterActiveRows, formatCost, formatTokens, resolveRootID, visibleRows, type Row } from "./model.js"
 import type { definition } from "./definition.js"
 import { TokenChip } from "./bits.js"
 import { OutputBlock, message, type OutputTab } from "./output.js"
@@ -100,8 +100,10 @@ export function DashboardView(props: { session: MountedSession }) {
     (session) => {
       setLoading(true)
       const id = ++syncSeq
+      // Sync the root family, not just this session: inside a subagent its siblings would stay unloaded.
+      const rootID = resolveRootID(session.server.data.session.list(), session.id)
       void session.server.data.session
-        .sync(session.id, { children: true })
+        .sync(rootID, { children: true })
         .catch((error: unknown) => {
           if (id !== syncSeq) return
           ctx.toast.show({ variant: "error", title: ctx.t("state.error", { message: message(error) }) })
@@ -176,7 +178,8 @@ export function DashboardView(props: { session: MountedSession }) {
   const finishedExpanded = () => finishedOpen() ?? finishedCount() <= FINISHED_AUTO_LIMIT
 
   const visible = createMemo(() => {
-    if (activeOnly()) return active().filter((row) => !row.ellipsis)
+    // Keep the ancestors of a running row: filtering them out left deep rows detached from the tree.
+    if (activeOnly()) return filterActiveRows(rows())
     return finishedExpanded() ? [...active(), ...finished()] : active()
   })
 
@@ -186,6 +189,8 @@ export function DashboardView(props: { session: MountedSession }) {
   })
   const more = createMemo(() => nonEllipsisCount(visible()) - nonEllipsisCount(shown()))
   const shownSplit = createMemo(() => {
+    // The active filter already kept ancestors, finished ones included: render its list as-is.
+    if (activeOnly()) return { active: shown(), finished: [] }
     const running = new Set(active().map((row) => row.id))
     return {
       active: shown().filter((row) => running.has(row.id)),
@@ -348,7 +353,7 @@ export function DashboardView(props: { session: MountedSession }) {
             <OutputBlock
               data={props.session.server.data.session}
               id={row().id}
-              depth={row().depth}
+              depth={0}
               pending={pendingOutputs().has(row().id)}
               tab={outputTab()}
               onTab={setOutputTab}

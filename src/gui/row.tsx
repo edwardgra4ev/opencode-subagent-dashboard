@@ -65,9 +65,10 @@ export function rowLine(ui: RowUi, row: () => Row, where: "list" | "detail") {
         classList={{
           "sd-muted": row().missing,
           "sd-pending": row().pending,
-          "sd-deep": row().depth > 0,
+          "sd-deep": where !== "detail" && row().depth > 0,
         }}
-        style={{ "padding-left": `${8 + row().depth * 14}px` }}
+        // The detail transcript is always flush with the panel: its row's depth is the list's indentation, not its own.
+        style={{ "padding-left": where === "detail" ? "8px" : `${8 + row().depth * 14}px` }}
         disabled={row().missing && where !== "detail"}
         aria-hidden={row().ellipsis ? "true" : undefined}
         aria-label={

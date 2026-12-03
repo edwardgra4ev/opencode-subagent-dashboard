@@ -1,12 +1,15 @@
 import { describe, expect, it } from "vitest"
 import {
   buildTree,
+  effectiveParentID,
+  filterActiveRows,
   formatCost,
   formatElapsed,
   formatTokens,
   lastAssistantText,
   mergeBackground,
   reasoningBlocks,
+  resolveRootID,
   sortRows,
   userPromptText,
   visibleRows,
@@ -224,6 +227,64 @@ describe("buildTree", () => {
   })
 })
 
+// --- family roots and forks -----------------------------------------------------
+
+describe("effectiveParentID", () => {
+  it("prefers parentID and falls back to the fork source", () => {
+    expect(effectiveParentID(info({ id: "sub", parentID: "root" }))).toBe("root")
+    expect(effectiveParentID(info({ id: "fork", fork: { sessionID: "base", boundary: {} as never } }))).toBe("base")
+    expect(effectiveParentID(info({ id: "root" }))).toBeUndefined()
+  })
+})
+
+describe("resolveRootID", () => {
+  it("climbs parentID and fork.sessionID to the family root", () => {
+    const infos = [
+      info({ id: "root" }),
+      info({ id: "child", parentID: "root" }),
+      info({ id: "grandchild", parentID: "child" }),
+      info({ id: "forked", fork: { sessionID: "child", boundary: {} as never } }),
+    ]
+    expect(resolveRootID(infos, "grandchild")).toBe("root")
+    expect(resolveRootID(infos, "forked")).toBe("root")
+    expect(resolveRootID(infos, "root")).toBe("root")
+  })
+
+  it("treats an unknown or out-of-list parent as the root and survives a cycle", () => {
+    const orphan = [info({ id: "orphan", parentID: "gone" })]
+    expect(resolveRootID(orphan, "orphan")).toBe("orphan")
+    const cyclic = [info({ id: "a", parentID: "b" }), info({ id: "b", parentID: "a" })]
+    expect(() => resolveRootID(cyclic, "a")).not.toThrow()
+  })
+})
+
+describe("buildTree with forks", () => {
+  it("nests a fork under the session it was forked from", () => {
+    const infos = [
+      info({ id: "root" }),
+      info({ id: "forked", fork: { sessionID: "root", boundary: {} as never }, time: { created: 200, updated: 200 } }),
+      info({ id: "child", parentID: "root", time: { created: 100, updated: 100 } }),
+    ]
+    const rows = buildTree(infos, "root", deps())
+    expect(rows.map((r) => [r.id, r.depth, r.parentID])).toEqual([
+      ["forked", 0, "root"],
+      ["child", 0, "root"],
+    ])
+  })
+})
+
+describe("filterActiveRows", () => {
+  it("keeps running rows with their ancestors and drops finished siblings and ellipsis markers", () => {
+    const rows = [
+      row({ id: "done-parent", status: "succeeded", depth: 0 }),
+      row({ id: "live", status: "running", depth: 1, parentID: "done-parent" }),
+      row({ id: "sibling", status: "succeeded", depth: 0 }),
+      row({ id: "marker", status: "idle", depth: 2, parentID: "live", ellipsis: true }),
+    ]
+    expect(filterActiveRows(rows).map((r) => r.id)).toEqual(["done-parent", "live"])
+  })
+})
+
 // --- mergeBackground -----------------------------------------------------------
 
 describe("mergeBackground", () => {
@@ -295,6 +356,18 @@ describe("visibleRows", () => {
     expect(a).toHaveLength(1)
     expect(a[0]).toMatchObject({ title: "Alpha", status: "running", missing: true })
     expect(rows.some((r) => r.id === "x")).toBe(false)
+  })
+
+  it("keeps the whole family when the routed session is a nested subagent", () => {
+    const infos = [
+      info({ id: "root" }),
+      info({ id: "a", parentID: "root", time: { created: 300, updated: 300 } }),
+      info({ id: "a1", parentID: "a", time: { created: 200, updated: 200 } }),
+      info({ id: "b", parentID: "root", time: { created: 100, updated: 100 } }),
+    ]
+    const rows = visibleRows(data(infos), { id: "a1", background: [] })
+    expect(rows.map((r) => r.id)).toEqual(["a", "a1", "b"])
+    expect(rows.map((r) => r.depth)).toEqual([0, 1, 0])
   })
 })
 

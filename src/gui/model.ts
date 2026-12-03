@@ -33,10 +33,30 @@ export type BuildDeps = {
 /** Deepest row depth; rows below it are not expanded. */
 const MAX_DEPTH = 3
 
+/** Parent link unifying subagents (`parentID`) and forks (`fork.sessionID`). */
+export function effectiveParentID(info: SessionInfo): string | undefined {
+  return info.parentID ?? info.fork?.sessionID
+}
+
+/** Walks parent links up to the root session, stopping on a cycle or a parent outside `infos`. */
+export function resolveRootID(infos: readonly SessionInfo[], sessionID: string): string {
+  const byId = new Map<string, SessionInfo>()
+  for (const info of infos) byId.set(info.id, info)
+  let current = sessionID
+  const seen = new Set<string>([current])
+  while (true) {
+    const parent = byId.get(current)
+    const next = parent ? effectiveParentID(parent) : undefined
+    if (!next || seen.has(next) || !byId.has(next)) return current
+    seen.add(next)
+    current = next
+  }
+}
+
 function toRow(info: SessionInfo, depth: number, deps: BuildDeps): Row {
   return {
     id: info.id,
-    parentID: info.parentID,
+    parentID: effectiveParentID(info),
     depth,
     agent: info.agent,
     title: info.title?.trim() || info.agent || info.id,
@@ -80,14 +100,15 @@ export function sortRows<T extends { status: AgentStatus; startedAt: number }>(r
   return [...rows].sort((a, b) => rank(a) - rank(b) || b.startedAt - a.startedAt)
 }
 
-/** All descendants of `rootID` by `parentID`, DFS; direct children have depth 0. */
+/** All descendants of `rootID` by `parentID` or `fork.sessionID`, DFS; direct children have depth 0. */
 export function buildTree(infos: SessionInfo[], rootID: string, deps: BuildDeps): Row[] {
   const children = new Map<string, SessionInfo[]>()
   for (const info of infos) {
-    if (!info.parentID) continue
-    const siblings = children.get(info.parentID)
+    const parent = effectiveParentID(info)
+    if (!parent) continue
+    const siblings = children.get(parent)
     if (siblings) siblings.push(info)
-    else children.set(info.parentID, [info])
+    else children.set(parent, [info])
   }
 
   const rows: Row[] = []
@@ -110,6 +131,21 @@ export function buildTree(infos: SessionInfo[], rootID: string, deps: BuildDeps)
   return rows
 }
 
+/** Running rows plus the ancestors that keep them attached to the tree; finished siblings and ellipsis markers drop out. */
+export function filterActiveRows(rows: readonly Row[]): Row[] {
+  const byId = new Map(rows.map((row) => [row.id, row]))
+  const keep = new Set<string>()
+  for (const row of rows) {
+    if (row.ellipsis || row.status !== "running") continue
+    let current: Row | undefined = row
+    while (current && !keep.has(current.id)) {
+      keep.add(current.id)
+      current = current.parentID ? byId.get(current.parentID) : undefined
+    }
+  }
+  return rows.filter((row) => !row.ellipsis && keep.has(row.id))
+}
+
 export type SessionData = ServerRef["data"]["session"]
 
 /** The session's rows as the panel shows them: the store tree plus background subagents not in the store yet. */
@@ -121,7 +157,10 @@ export function visibleRows(
     status: (id) => data.status(id),
     missing: (id) => data.missing(id),
   }
-  return mergeBackground(buildTree(data.list(), session.id, deps), session.background)
+  const infos = data.list()
+  // Build from the root so opening a nested subagent keeps its siblings and ancestors in view.
+  const rootID = resolveRootID(infos, session.id)
+  return mergeBackground(buildTree(infos, rootID, deps), session.background)
 }
 
 /** Adds running `background` subagents that are not in the store yet, pending rows first. */

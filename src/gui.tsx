@@ -1,10 +1,10 @@
-import { Command, MenuItem, Panel, Plugin, Style, createKeyed, type PanelTab } from "@opencode/plugin/gui"
+import { Command, MenuItem, Panel, Plugin, Style, type PanelTab } from "@opencode/plugin/gui"
 import { createEffect, createMemo, createSignal } from "solid-js"
 import { definition } from "./gui/definition.js"
 import { DashboardView } from "./gui/dashboard.js"
 import { forgetPanelState } from "./gui/panel-state.js"
 import { panelCss } from "./gui/css.js"
-import { visibleRows, type AgentStatus } from "./gui/model.js"
+import { resolveRootID, visibleRows, type AgentStatus } from "./gui/model.js"
 
 type Snapshot = { status: AgentStatus; title: string; agent?: string; endedAt?: number; busyAt?: number }
 
@@ -19,8 +19,11 @@ export default Plugin.define({
     // Restored once from the persisted layout after it mounts: before that `ready()` is false and there is no
     // current session, so a read in `setup` would always start unpinned.
     let pinned = false
+    // The panel was on screen, not merely in the strip: a session switch may bring it back only while this holds.
+    let keepVisible = false
     const pin = () => {
       pinned = true
+      keepVisible = true
     }
 
     let initialized = false
@@ -30,25 +33,44 @@ export default Plugin.define({
       const current = ctx.sessions.current()
       if (!current) return
       initialized = true
+      const state = ctx.layout.state(key, current)
       pinned =
-        ctx.layout.state(key, current) !== "closed" ||
+        state !== "closed" ||
         ctx.sessions.list().some((session) => ctx.layout.state(key, session) !== "closed")
+      keepVisible = state === "visible"
       // Pinned but closed in the restored current session: open it once here, so no tab switch is needed after a restart.
       // `append` keeps the selection and the preview slot: the restore must not steal another panel's tab.
-      if (pinned && ctx.layout.state(key, current) === "closed") {
+      if (pinned && state === "closed") {
         ctx.layout.open(key, current, { tab: "append" })
       }
     })
 
-    // Every routing gives a new session object; reopen the tab if the user pinned it and this session lacks it.
-    createKeyed(
-      () => ctx.sessions.current(),
-      (session) => {
-        if (pinned && ctx.layout.state(key, session) === "closed") {
-          ctx.layout.open(key, session, { tab: "append" })
+    let trackedKey: string | undefined
+    createEffect(() => {
+      if (!ctx.layout.ready()) return
+      const current = ctx.sessions.current()
+      if (!current) return
+      const state = ctx.layout.state(key, current)
+      if (current.key !== trackedKey) {
+        trackedKey = current.key
+        // Reopening a tab whose pane the user hid used to force the side region back open on every switch.
+        if (keepVisible && state !== "visible") {
+          ctx.layout.open(key, current, { tab: "select" })
+          return
         }
-      },
-    )
+        if (pinned && state === "closed") {
+          ctx.layout.open(key, current, { tab: "append" })
+        }
+        return
+      }
+      // Same session: mirror the user's manual show/hide so a later switch honours it.
+      if (state === "visible") {
+        pinned = true
+        keepVisible = true
+      } else if (state === "active" || state === "closed") {
+        keepVisible = false
+      }
+    })
 
     // The routed session's rows, computed once per update: the running count and the notification snapshot share it.
     const currentRows = createMemo(() => {
@@ -59,13 +81,13 @@ export default Plugin.define({
     // Running count for the tab title, so a background subagent is visible without the window-bottom strip.
     const [running, setRunning] = createSignal(0)
     createEffect(() => {
-      setRunning(currentRows()?.filter((row) => row.status === "running").length ?? 0)
+      setRunning(currentRows()?.filter((row) => !row.ellipsis && row.status === "running").length ?? 0)
     })
 
     // Last snapshot of the routed session's rows: a row that reaches a terminal status after another one notifies,
     // a first sight of a row or a session does not. The old strip owned this; the panel itself is per session now.
     let snapshot = new Map<string, Snapshot>()
-    let route: string | undefined
+    let routeRoot: string | undefined
     createEffect(() => {
       const current = ctx.sessions.current()
       const rows = currentRows()
@@ -82,8 +104,12 @@ export default Plugin.define({
           })
         }
       }
-      const previous = current?.key === route ? snapshot : undefined
-      route = current?.key
+      // Keyed by the family root: navigating into a subagent must not reset the snapshot and re-notify.
+      const nextRoot = current
+        ? `${current.server.id}\n${resolveRootID(current.server.data.session.list(), current.id)}`
+        : undefined
+      const previous = nextRoot && nextRoot === routeRoot ? snapshot : undefined
+      routeRoot = nextRoot
       snapshot = next
       if (!current || !previous) return
       for (const [id, row] of next) {
@@ -94,7 +120,7 @@ export default Plugin.define({
           message: row.agent,
           variant: row.status === "failed" ? "error" : "default",
           session: { server: current.server.id, id },
-          id: `${current.id}:${id}:${row.status}:${row.endedAt ?? row.busyAt ?? 0}`,
+          id: `${nextRoot}:${id}:${row.status}:${row.endedAt ?? row.busyAt ?? 0}`,
         })
       }
     })

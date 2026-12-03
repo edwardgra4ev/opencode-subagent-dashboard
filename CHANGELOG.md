@@ -4,6 +4,22 @@ All notable changes to this plugin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions use
 [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Opening a nested subagent no longer empties the tree: rows are built from the session's family root, and
+  the family is synced from that root, so siblings and ancestors stay visible.
+- Forked sessions now appear under the session they were forked from (`fork.sessionID`), not only by `parentID`.
+- The tab title no longer counts the synthetic `…` marker as a running subagent.
+- Completion notifications no longer reset when navigating into a subagent: the status snapshot is keyed by
+  the family root, so a finish is reported once.
+- The active filter keeps the ancestors of a running row, so deep rows are no longer rendered detached from
+  the tree; its list also skips the finished group instead of hiding kept ancestors there.
+- A nested subagent's detail transcript is flush with the panel instead of inheriting the row's tree depth.
+- Hiding the panel no longer makes it reopen on the next session switch; it comes back only if it was visible
+  when the session changed.
+
 ## [0.2.2] - 2026-11-24
 
 ### Added
